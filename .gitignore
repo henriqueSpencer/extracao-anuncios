@@ -1,0 +1,23 @@
+# Dados coletados (nomes e telefones de anunciantes)
+*.csv
+*.xlsx
+*.html
+cache*/
+
+# Credenciais e sessoes
+.env*
+*.pem
+*.key
+*cookies*
+*credentials*
+
+# Ambiente local
+venv/
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+.claude/
+.DS_Store
+*.log
