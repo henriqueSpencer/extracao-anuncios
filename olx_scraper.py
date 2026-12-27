@@ -13,6 +13,12 @@ logradouro e Nominatim/OpenStreetMap para lat/lng a partir do CEP.
 Modo incremental (padrao): le o CSV existente, coleta apenas anuncios novos
 e enriquece apenas os que ainda nao tem dados detalhados.
 
+Coleta interrompida (bloqueio, queda): fica um arquivo '<csv>.incompleto' e a
+proxima execucao passa pelas paginas ja conhecidas ate completar o que faltou.
+
+Precos: quando um anuncio conhecido reaparece com outro preco, o CSV e atualizado
+e a mudanca vai para '<csv>-historico-precos.csv'.
+
 Uso rapido:
     python olx_scraper.py                                  # todos de Natal-RN
     python olx_scraper.py --neighborhood "Lagoa Nova"      # filtra por bairro
@@ -135,6 +141,14 @@ CSV_COLUMNS = [
     "url",
 ]
 
+# Ritmo da coleta: devagar de proposito, para nao sobrecarregar o site
+PAGE_DELAY = 10.0              # segundos entre paginas da listagem (+ jitter)
+DETAIL_DELAY = (5.0, 10.0)     # segundos entre paginas individuais (min, max)
+BLOCK_WAIT = 60.0              # 1a espera apos HTTP 403/429; dobra a cada vez
+MAX_CONSECUTIVE_BLOCKS = 3     # paginas individuais bloqueadas ate desistir
+
+MAX_LISTING_PAGES = 100        # limite padrao de paginas da listagem
+
 TZ_RECIFE = ZoneInfo("America/Recife")
 
 logger = logging.getLogger("olx_scraper")
@@ -185,9 +199,11 @@ def _fetch_with_retry(
             resp = session.get(url, headers=headers, timeout=30)
 
             if resp.status_code in (429, 403):
-                wait = delay * (2 ** attempt) + random.uniform(1, 5)
+                if attempt == max_retries:
+                    break
+                wait = BLOCK_WAIT * (2 ** (attempt - 1)) + random.uniform(1, 5)
                 logger.warning(
-                    "HTTP %d em %s — rate limit. Aguardando %.1fs (%d/%d).",
+                    "HTTP %d em %s — bloqueado. Aguardando %.1fs (%d/%d).",
                     resp.status_code,
                     url[:80],
                     wait,
@@ -314,7 +330,7 @@ def _fetch_listing_page(
     *,
     cache_dir: Path | None = None,
     use_cache: bool = False,
-    delay: float = 2.0,
+    delay: float = PAGE_DELAY,
 ) -> str:
     """Baixa (ou le do cache) o HTML de uma pagina da listagem."""
     cache_file = cache_dir / f"page_{page}.html" if cache_dir else None
@@ -440,6 +456,9 @@ def _parse_ad_detail_html(html: str, url: str) -> dict | None:
     }
 
 
+_consecutive_blocks = 0
+
+
 async def _async_fetch(
     aio_session: aiohttp.ClientSession,
     url: str,
@@ -449,12 +468,14 @@ async def _async_fetch(
 ) -> str | None:
     """Fetch async com semaforo, retry e backoff.
 
-    O semaforo controla concorrencia. Jitter curto (0.3-0.8s) entre requests
-    dentro do semaforo para nao disparar tudo junto mas sem atrasar demais.
-    OLX tolera ~5 req/s de paginas individuais sem bloquear.
+    O semaforo controla concorrencia; ha uma pausa de DETAIL_DELAY antes de cada
+    pagina. Apos MAX_CONSECUTIVE_BLOCKS paginas bloqueadas, para de acessar o site.
     """
+    global _consecutive_blocks
     async with semaphore:
-        await asyncio.sleep(random.uniform(0.3, 0.8))
+        if _consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS:
+            return None
+        await asyncio.sleep(random.uniform(*DETAIL_DELAY))
 
         for attempt in range(1, max_retries + 1):
             try:
@@ -465,14 +486,19 @@ async def _async_fetch(
                         logger.debug("HTTP %d em %s — anuncio removido.", resp.status, url[:80])
                         return "__GONE__"
                     if resp.status in (429, 403):
-                        wait = 3.0 * (2 ** attempt) + random.uniform(2, 8)
+                        _consecutive_blocks += 1
+                        wait = BLOCK_WAIT * (2 ** (_consecutive_blocks - 1))
                         logger.warning(
-                            "HTTP %d em %s — rate limit. Aguardando %.1fs (%d/%d).",
-                            resp.status, url[:80], wait, attempt, max_retries,
+                            "HTTP %d em %s — bloqueado (%d/%d seguidos).",
+                            resp.status, url[:80],
+                            _consecutive_blocks, MAX_CONSECUTIVE_BLOCKS,
                         )
-                        await asyncio.sleep(wait)
-                        continue
+                        if _consecutive_blocks < MAX_CONSECUTIVE_BLOCKS:
+                            logger.info("Aguardando %.0fs antes da proxima pagina.", wait)
+                            await asyncio.sleep(wait)
+                        return None
                     resp.raise_for_status()
+                    _consecutive_blocks = 0
                     return await resp.text()
             except Exception as exc:
                 exc_str = str(exc)
@@ -629,12 +655,11 @@ async def _enrich_single_ad(
 async def _async_enrich_all(
     pending_rows: list[tuple[int, dict]],
     *,
-    max_concurrent: int = 5,
+    max_concurrent: int = 1,
 ) -> dict[int, dict]:
     """Orquestra o enriquecimento async de todos os anuncios pendentes.
 
-    max_concurrent=5: ate 5 requests simultaneos para a OLX (cada um com
-    jitter de 0.3-0.8s, resultando em ~3-4 req/s efetivo — seguro).
+    max_concurrent=1: uma pagina da OLX por vez, com pausa de DETAIL_DELAY.
     Geocode usa semaforo separado (1) por causa do rate limit do Nominatim.
     """
     olx_semaphore = asyncio.Semaphore(max_concurrent)
@@ -701,7 +726,7 @@ def enrich_ads(df: pd.DataFrame, output_path: str) -> pd.DataFrame:
     Na proxima execucao, anuncios com description preenchida sao pulados.
 
     Delays calibrados:
-    - OLX: 5 concorrentes, jitter 0.3-0.8s cada = ~3-4 req/s efetivo
+    - OLX: uma pagina por vez, com pausa de DETAIL_DELAY
     - ViaCEP: sem limite — dispara direto
     - Nominatim: 1 req/s (hard limit) via semaforo dedicado
     """
@@ -796,8 +821,8 @@ def collect(
     base_url: str = DEFAULT_URL,
     neighborhood: str | None = None,
     target_year: int | None = None,
-    max_pages: int = 100,
-    delay: float = 2.0,
+    max_pages: int = MAX_LISTING_PAGES,
+    delay: float = PAGE_DELAY,
     cache_dir: str | None = None,
     use_cache: bool = False,
     output: str | None = None,
@@ -840,6 +865,36 @@ def collect(
     else:
         df_existing, known_ids = _load_existing_csv(output)
 
+    # Marcador de coleta incompleta: criado ao comecar, removido so ao completar
+    marker = Path(f"{output}.incompleto")
+    scope = neighborhood or "todos"
+    resuming = marker.exists() and not full
+    if resuming:
+        logger.info("Coleta anterior incompleta — passando pelas paginas conhecidas.")
+
+    history_path = Path(output).with_name(f"{Path(output).stem}-historico-precos.csv")
+    row_by_id = {int(v): i for i, v in df_existing["listId"].dropna().items()}
+    price_changes: list[dict] = []
+    total_price_changes = 0
+
+    def _update_price(ad: dict) -> None:
+        """Atualiza o preco de um anuncio conhecido, registrando o anterior."""
+        idx = row_by_id.get(ad["listId"])
+        new_price = ad.get("priceValue")
+        if idx is None or _extract_number(new_price) is None:
+            return
+        old_price = df_existing.at[idx, "price"]
+        if _extract_number(old_price) == _extract_number(new_price):
+            return
+        df_existing.at[idx, "price"] = new_price
+        price_changes.append({
+            "listId": ad["listId"],
+            "data": datetime.now(TZ_RECIFE).strftime("%Y-%m-%d %H:%M:%S"),
+            "preco_anterior": old_price,
+            "preco_novo": new_price,
+            "url": ad.get("url"),
+        })
+
     cache_path = Path(cache_dir) if cache_dir else None
     session = requests.Session()
 
@@ -854,7 +909,8 @@ def collect(
     last_checkpoint = 0
 
     def _save_checkpoint(reason: str) -> pd.DataFrame:
-        """Mescla novos registros com existentes e salva CSV intermediario."""
+        """Mescla novos registros com existentes e salva CSV e historico de precos."""
+        nonlocal total_price_changes
         df_new = pd.DataFrame(new_records)
         if not df_existing.empty and not df_new.empty:
             df = pd.concat([df_new, df_existing], ignore_index=True)
@@ -869,6 +925,14 @@ def collect(
         df = df.drop_duplicates(subset="listId", keep="first")
         df = _compute_derived_columns(df)
         df.to_csv(output, index=False, encoding="utf-8-sig")
+        if price_changes:
+            is_new = not history_path.exists()
+            pd.DataFrame(price_changes).to_csv(
+                history_path, mode="a", header=is_new, index=False,
+                encoding="utf-8-sig" if is_new else "utf-8",
+            )
+            total_price_changes += len(price_changes)
+            price_changes.clear()
         logger.info(
             "Checkpoint salvo (%s): %d registros em %s",
             reason, len(df), output,
@@ -889,7 +953,7 @@ def collect(
             )
         except RuntimeError as exc:
             logger.error("Falha na pagina %d: %s — salvando checkpoint e encerrando.", page, exc)
-            if new_records:
+            if new_records or price_changes:
                 _save_checkpoint(f"erro na pag {page}")
             incomplete = True
             break
@@ -898,8 +962,14 @@ def collect(
         pages_visited += 1
 
         if not raw_ads:
+            # Sem os dados do Next.js nao e o fim da lista: e bloqueio ou mudanca
+            incomplete = "__next_f" not in html and "__NEXT_DATA__" not in html
+            should_stop = True
             logger.info("Pagina %d sem anuncios — encerrando.", page)
             break
+
+        if not marker.exists():
+            marker.write_text(scope, encoding="utf-8")
 
         page_records: list[dict] = []
         older_count = 0
@@ -915,6 +985,7 @@ def collect(
 
             if list_id in known_ids:
                 known_count += 1
+                _update_price(ad)
                 continue
 
             orig_ts = _ad_timestamp(ad)
@@ -963,14 +1034,14 @@ def collect(
         logger.info(" | ".join(parts))
 
         # Checkpoint a cada N paginas
-        if page - last_checkpoint >= CHECKPOINT_EVERY and new_records:
+        if page - last_checkpoint >= CHECKPOINT_EVERY and (new_records or price_changes):
             _save_checkpoint(f"pag {page}")
             last_checkpoint = page
 
         # So para quando a pagina inteira e conhecida/antiga: anuncios renovados
         # ou em destaque aparecem fora de ordem no meio dos novos.
         nothing_new = not (page_records or page_skipped_neighborhood or newer_count)
-        if nothing_new and (older_count or (known_count and not full)):
+        if nothing_new and (older_count or (known_count and not (full or resuming))):
             logger.info(
                 "Pagina %d sem novidades (%d conhecidos, %d anteriores a %d) — encerrando.",
                 page, known_count, older_count, target_year,
@@ -988,8 +1059,11 @@ def collect(
             "Nenhum anuncio foi lido da OLX — bloqueio (HTTP 403) ou mudanca no "
             "site. O CSV nao foi alterado."
         )
-    if incomplete:
-        logger.warning("COLETA INCOMPLETA: a listagem foi interrompida na pagina %d.", page)
+    # Chegou ao limite de paginas sem alcancar o fim nem os anuncios conhecidos
+    if not should_stop and not incomplete:
+        logger.warning("Limite de %d paginas atingido; pode haver anuncios mais antigos.", page)
+        # No limite padrao, repetir nao alcancaria mais nada: considera completa
+        incomplete = page < MAX_LISTING_PAGES
 
     t_listing = _time.monotonic() - t_start
     logger.info(
@@ -1004,28 +1078,19 @@ def collect(
         )
 
     # --- Montar DataFrame final ---
-    df_new = pd.DataFrame(new_records)
+    df = _save_checkpoint("final")
 
-    if not df_existing.empty and not df_new.empty:
-        df = pd.concat([df_new, df_existing], ignore_index=True)
-    elif not df_new.empty:
-        df = df_new
-    else:
-        df = df_existing
+    if incomplete:
+        logger.warning(
+            "COLETA INCOMPLETA: parou na pagina %d. Rode de novo para completar.", page
+        )
+    elif marker.exists() and (neighborhood is None or marker.read_text(encoding="utf-8") == scope):
+        marker.unlink()
 
-    # Garantir colunas na ordem certa
-    for col in CSV_COLUMNS:
-        if col not in df.columns:
-            df[col] = None
-    df = df[CSV_COLUMNS]
+    if total_price_changes:
+        logger.info("%d precos atualizados — historico em %s", total_price_changes, history_path)
 
-    # Deduplicacao
-    df = df.drop_duplicates(subset="listId", keep="first")
-
-    # Colunas calculadas
-    df = _compute_derived_columns(df)
-
-    # --- Enriquecimento (async, 5 concorrentes, salva a cada 50) ---
+    # --- Enriquecimento (uma pagina por vez, salva a cada 50) ---
     if not skip_enrich and not df.empty:
         print("\n--- Iniciando enriquecimento (paginas individuais, async) ---")
         df = enrich_ads(df, output)
@@ -1159,14 +1224,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-pages",
         type=int,
-        default=100,
-        help="Numero maximo de paginas a percorrer (default: 100).",
+        default=MAX_LISTING_PAGES,
+        help=f"Numero maximo de paginas a percorrer (default: {MAX_LISTING_PAGES}).",
     )
     parser.add_argument(
         "--delay",
         type=float,
-        default=2.0,
-        help="Delay base em segundos entre paginas de listagem (default: 2.0).",
+        default=PAGE_DELAY,
+        help=f"Delay base em segundos entre paginas de listagem (default: {PAGE_DELAY:.0f}).",
     )
     parser.add_argument(
         "--cache-dir",

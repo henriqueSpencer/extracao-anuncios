@@ -3,6 +3,7 @@
 *.xlsx
 *.html
 cache*/
+*.incompleto
 
 # Credenciais e sessoes
 .env*
